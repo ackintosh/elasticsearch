@@ -17,6 +17,7 @@ import org.elasticsearch.action.index.IndexRequestBuilder;
 import org.elasticsearch.action.search.SearchRequestBuilder;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.action.search.SearchType;
+import org.elasticsearch.cluster.routing.Murmur3HashFunction;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.lucene.search.function.CombineFunction;
@@ -971,11 +972,12 @@ public class QueryRescorerIT extends ESIntegTestCase {
             .sorted(Comparator.comparingDouble(GroupDoc::secondPassScore).reversed())
             .toArray(GroupDoc[]::new);
 
+        int resultSize = Math.min(numGroups, 10);
         var request = client().prepareSearch("test")
             .setQuery(fieldValueScoreQuery("firstPassScore"))
             .addRescorer(new QueryRescorerBuilder(fieldValueScoreQuery("secondPassScore")).setQueryWeight(0f).windowSize(numGroups))
             .setCollapse(new CollapseBuilder("group"))
-            .setSize(Math.min(numGroups, 10));
+            .setSize(resultSize);
         if (randomBoolean()) {
             request.addSort(SortBuilders.scoreSort());
             request.addSort(new FieldSortBuilder(FieldSortBuilder.SHARD_DOC_FIELD_NAME));
@@ -983,6 +985,7 @@ public class QueryRescorerIT extends ESIntegTestCase {
         long expectedNumHits = numHits;
         assertResponse(request, resp -> {
             assertThat(resp.getHits().getTotalHits().value(), equalTo(expectedNumHits));
+            assertThat(resp.getHits().getHits().length, equalTo(Math.min(resultSize, sortedGroups.length)));
             for (int pos = 0; pos < resp.getHits().getHits().length; pos++) {
                 SearchHit hit = resp.getHits().getAt(pos);
                 assertThat(hit.getId(), equalTo(sortedGroups[pos].id()));
@@ -991,6 +994,93 @@ public class QueryRescorerIT extends ESIntegTestCase {
                 assertThat(hit.getScore(), equalTo(sortedGroups[pos].secondPassScore));
             }
         });
+    }
+
+    public void testRescoreAfterCollapseRandomWithoutRoutingAcrossShards() throws Exception {
+        final int numShards = randomIntBetween(2, 5);
+        assertAcked(
+            prepareCreate("test").setSettings(indexSettings(numShards, 0)).setMapping("group", "type=keyword", "shouldFilter", "type=boolean")
+        );
+        ensureGreen("test");
+
+        int numGroups = randomIntBetween(1, 100);
+        GroupDoc[] groups = new GroupDoc[numGroups];
+        long numHits = 0;
+        List<IndexRequestBuilder> requests = new ArrayList<>();
+
+        for (int group = 0; group < numGroups; group++) {
+            for (int shard = 0; shard < numShards; shard++) {
+                boolean shouldFilter = rarely();
+                float firstPassScore = randomFloat();
+                float secondPassScore = randomFloat();
+                float bestScore = groups[group] == null ? -1 : groups[group].firstPassScore;
+                while (firstPassScore == bestScore) {
+                    // avoid first-pass score ties for the collapse winner in this group
+                    firstPassScore = randomFloat();
+                }
+
+                String id = idForShard("group-" + group + "-doc", shard, numShards);
+                var groupDoc = new GroupDoc(id, Integer.toString(group), firstPassScore, secondPassScore, shouldFilter);
+                if (shouldFilter == false) {
+                    numHits++;
+                    if (firstPassScore > bestScore) {
+                        groups[group] = groupDoc;
+                    }
+                }
+                requests.add(
+                    client().prepareIndex("test")
+                        .setId(groupDoc.id())
+                        .setSource(
+                            "group",
+                            groupDoc.group(),
+                            "firstPassScore",
+                            groupDoc.firstPassScore(),
+                            "secondPassScore",
+                            groupDoc.secondPassScore(),
+                            "shouldFilter",
+                            groupDoc.shouldFilter()
+                        )
+                );
+            }
+        }
+        indexRandom(true, requests);
+
+        GroupDoc[] sortedGroups = Arrays.stream(groups)
+            .filter(g -> g != null)
+            .sorted(Comparator.comparingDouble(GroupDoc::secondPassScore).reversed())
+            .toArray(GroupDoc[]::new);
+
+        int resultSize = Math.min(numGroups, 10);
+        var request = client().prepareSearch("test")
+            .setQuery(fieldValueScoreQuery("firstPassScore"))
+            .addRescorer(new QueryRescorerBuilder(fieldValueScoreQuery("secondPassScore")).setQueryWeight(0f).windowSize(numGroups))
+            .setCollapse(new CollapseBuilder("group"))
+            .setSize(resultSize);
+        if (randomBoolean()) {
+            request.addSort(SortBuilders.scoreSort());
+            request.addSort(new FieldSortBuilder(FieldSortBuilder.SHARD_DOC_FIELD_NAME));
+        }
+        long expectedNumHits = numHits;
+        assertResponse(request, resp -> {
+            assertThat(resp.getHits().getTotalHits().value(), equalTo(expectedNumHits));
+            assertThat(resp.getHits().getHits().length, equalTo(Math.min(resultSize, sortedGroups.length)));
+            for (int pos = 0; pos < resp.getHits().getHits().length; pos++) {
+                SearchHit hit = resp.getHits().getAt(pos);
+                assertThat(hit.getId(), equalTo(sortedGroups[pos].id()));
+                String group = hit.field("group").getValue();
+                assertThat(group, equalTo(sortedGroups[pos].group()));
+                assertThat(hit.getScore(), equalTo(sortedGroups[pos].secondPassScore));
+            }
+        });
+    }
+
+    private static String idForShard(String baseId, int targetShard, int numShards) {
+        for (int i = 0;; i++) {
+            String id = baseId + "-" + targetShard + "-" + i;
+            if (Math.floorMod(Murmur3HashFunction.hash(id), numShards) == targetShard) {
+                return id;
+            }
+        }
     }
 
     @Override
